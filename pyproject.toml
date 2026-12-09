@@ -1,0 +1,26 @@
+[project]
+name = "doctutor"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.2",
+    "logging>=0.4.9.6",
+    "openai>=3.66.0",
+    "pydantic-settings>=2.16.4",
+    "python-dotenv>=1.2.4",
+    "uvicorn>=0.56.0",
+]
+
+[[tool.uv.index]]
+url = "https://mirrors.aliyun.com/pypi/simple"
+default = true
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
