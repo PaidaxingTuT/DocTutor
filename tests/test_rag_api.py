@@ -1,0 +1,80 @@
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.rag import service
+from app.routers import rag
+
+client = TestClient(app)
+
+
+def test_ingest_success(monkeypatch):
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+
+    monkeypatch.setattr(service, "get_connection", lambda: fake_conn)
+    monkeypatch.setattr(service, "init_db", lambda conn: None)
+    monkeypatch.setattr(service, "insert_chunks", lambda conn, doc_id, chunks: len(chunks))
+
+    resp = client.post(
+        "/rag/ingest",
+        json={"doc_id": "demo", "content": "# 标题\n\n这是一段正文。"},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"doc_id": "demo", "chunks_inserted": 1}
+
+
+def test_ingest_empty_after_strip_returns_app_error():
+    # 仅含 frontmatter，切出 0 块 -> 触发领域错误 AppError (400)
+    resp = client.post(
+        "/rag/ingest",
+        json={"doc_id": "demo", "content": "---\ntitle: only\n---\n"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "empty_document"
+
+
+def test_ingest_invalid_payload_returns_422():
+    # 空 doc_id -> 交给 FastAPI/Pydantic 422 参数校验
+    resp = client.post(
+        "/rag/ingest",
+        json={"doc_id": "", "content": "hello"},
+    )
+    assert resp.status_code == 422
+
+
+def test_search_success(monkeypatch):
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+
+    monkeypatch.setattr(rag, "get_connection", lambda: fake_conn)
+    monkeypatch.setattr(rag, "register_vector", lambda conn: None)
+
+    captured: dict = {}
+
+    def fake_search(conn, doc_id, query, top_k=5, has_code=None):
+        captured.update(doc_id=doc_id, query=query, top_k=top_k, has_code=has_code)
+        return [
+            {
+                "heading_path": "索引 > HNSW",
+                "section_index": 3,
+                "chunk_index": 0,
+                "has_code": True,
+                "content": "```sql\nCREATE INDEX...\n```",
+                "distance": 0.25,
+            }
+        ]
+
+    monkeypatch.setattr(rag, "search_vector", fake_search)
+
+    resp = client.post(
+        "/rag/search",
+        json={"doc_id": "demo", "query": "建索引", "top_k": 3, "has_code": True},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["doc_id"] == "demo"
+    assert len(body["hits"]) == 1
+    assert body["hits"][0]["heading_path"] == "索引 > HNSW"
+    assert captured == {"doc_id": "demo", "query": "建索引", "top_k": 3, "has_code": True}

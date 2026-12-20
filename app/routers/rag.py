@@ -1,0 +1,103 @@
+from pathlib import PureWindowsPath
+from typing import Annotated
+
+from fastapi import APIRouter, Form, UploadFile
+from pgvector.psycopg import register_vector
+from pydantic import BaseModel, Field
+
+from app.rag import service
+from app.rag.parsers import ParsedDocument, ParserFactory
+from app.rag.store import get_connection, search_vector
+
+router = APIRouter(prefix="/rag", tags=["rag"])
+
+
+class IngestRequest(BaseModel):
+    doc_id: str = Field(..., min_length=1, description="文档唯一标识")
+    content: str = Field(..., min_length=1, description="Markdown 正文")
+    max_len: int = Field(default=800, ge=100, le=4000)
+    overlap: int = Field(default=100, ge=0, le=500)
+
+
+class IngestResponse(BaseModel):
+    doc_id: str
+    chunks_inserted: int
+
+
+class FileIngestResponse(IngestResponse):
+    filename: str
+    source_type: str
+    parser_name: str
+    metadata: dict[str, str | int]
+
+
+class SearchRequest(BaseModel):
+    doc_id: str = Field(..., min_length=1)
+    query: str = Field(..., min_length=1)
+    top_k: int = Field(default=5, ge=1, le=20)
+    has_code: bool | None = None
+
+
+class SearchHit(BaseModel):
+    heading_path: str
+    section_index: int
+    chunk_index: int
+    has_code: bool
+    content: str
+    distance: float
+
+
+class SearchResponse(BaseModel):
+    doc_id: str
+    query: str
+    hits: list[SearchHit]
+
+
+# 注意：底层 psycopg 和 OpenAI 客户端是同步阻塞调用，
+# 路由用 def（而非 async def），让 FastAPI 自动放进线程池，避免阻塞事件循环。
+@router.post("/ingest", response_model=IngestResponse)
+def ingest_document(req: IngestRequest) -> IngestResponse:
+    document = ParsedDocument(req.content, None, "markdown", "markdown")
+    count = service.ingest_document(req.doc_id, document, max_len=req.max_len, overlap=req.overlap)
+    return IngestResponse(doc_id=req.doc_id, chunks_inserted=count)
+
+
+@router.post("/ingest/file", response_model=FileIngestResponse)
+def ingest_file(
+    file: UploadFile,
+    doc_id: Annotated[str, Form(min_length=1, pattern=r"\S")],
+    max_len: Annotated[int, Form(ge=100, le=4000)] = 800,
+    overlap: Annotated[int, Form(ge=0, le=500)] = 100,
+) -> FileIngestResponse:
+    """上传 Markdown、TXT、DOCX、XLSX、HTML 或文本型 PDF，同一 doc_id 重新入库会覆盖旧内容。"""
+    filename = PureWindowsPath(file.filename or "").name
+    parser = ParserFactory.create(filename)
+    document = parser.parse(file.file.read(), filename)
+    count = service.ingest_document(doc_id, document, max_len=max_len, overlap=overlap)
+    return FileIngestResponse(
+        doc_id=doc_id,
+        chunks_inserted=count,
+        filename=filename,
+        source_type=document.source_type,
+        parser_name=document.parser_name,
+        metadata=document.metadata,
+    )
+
+
+@router.post("/search", response_model=SearchResponse)
+def search_document(req: SearchRequest) -> SearchResponse:
+    with get_connection() as conn:
+        register_vector(conn)
+        hits = search_vector(
+            conn,
+            req.doc_id,
+            req.query,
+            top_k=req.top_k,
+            has_code=req.has_code,
+        )
+
+    return SearchResponse(
+        doc_id=req.doc_id,
+        query=req.query,
+        hits=[SearchHit(**h) for h in hits],
+    )
