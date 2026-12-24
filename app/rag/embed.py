@@ -4,7 +4,6 @@ from app.config import settings
 
 
 def get_embed_client() -> OpenAI:
-    """按配置构造 Embedding 客户端（延迟初始化，避免 import 时产生副作用）"""
     return OpenAI(
         api_key=settings.embed_api_key,
         base_url=settings.embed_base_url,

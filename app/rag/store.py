@@ -18,7 +18,7 @@ def init_db(conn: psycopg.Connection) -> None:
     with conn.cursor() as cur:
         cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
 
-        cur.execute(
+        cur.execute(  # pyright: ignore[reportCallIssue]
             f"""
             CREATE TABLE IF NOT EXISTS doc_chunk (
                 id bigserial PRIMARY KEY,
