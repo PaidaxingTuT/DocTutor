@@ -170,6 +170,93 @@ def test_search_hybrid_success(monkeypatch):
         "rrf_score": 1 / 32 + 1 / 31,
         "vector_rank": 2,
         "keyword_rank": 1,
+        "rerank_score": None,
+        "rerank_rank": None,
     }
     assert calls["vector"] == ("demo", "ef_search", 8, True)
     assert calls["keyword"] == ("demo", "ef_search", 8, True)
+
+
+def test_search_hybrid_with_rerank_success(monkeypatch):
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+    monkeypatch.setattr(rag, "get_connection", lambda: fake_conn)
+    monkeypatch.setattr(rag, "register_vector", lambda conn: None)
+
+    def hit(chunk_id: int) -> dict:
+        return {
+            "id": chunk_id,
+            "heading_path": f"章节{chunk_id}",
+            "section_index": chunk_id,
+            "chunk_index": 0,
+            "has_code": True,
+            "content": f"内容{chunk_id}",
+        }
+
+    monkeypatch.setattr(
+        rag,
+        "search_vector",
+        lambda conn, doc_id, query, top_k=5, has_code=None: [
+            {**hit(7), "distance": 0.1},
+            {**hit(8), "distance": 0.2},
+        ],
+    )
+    monkeypatch.setattr(
+        rag,
+        "search_keyword",
+        lambda conn, doc_id, query, top_k=5, has_code=None: [
+            {**hit(8), "score": 0.9},
+            {**hit(9), "score": 0.8},
+        ],
+    )
+
+    captured: dict = {}
+
+    def fake_rerank(query, hits):
+        captured["query"] = query
+        captured["ids"] = [item["id"] for item in hits]
+        return [
+            {**hits[2], "rerank_score": 9.0, "rerank_rank": 1},
+            {**hits[0], "rerank_score": 8.0, "rerank_rank": 2},
+            {**hits[1], "rerank_score": 7.0, "rerank_rank": 3},
+        ]
+
+    monkeypatch.setattr(rag, "llm_rerank", fake_rerank)
+
+    resp = client.post(
+        "/rag/search/hybrid",
+        json={
+            "doc_id": "demo",
+            "query": "ef_search",
+            "top_k": 2,
+            "candidate_k": 8,
+            "rrf_k": 30,
+            "rerank": True,
+            "rerank_candidate_k": 3,
+            "has_code": True,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert captured == {"query": "ef_search", "ids": [8, 7, 9]}
+    assert [hit["id"] for hit in body["hits"]] == [9, 8]
+    assert body["hits"][0]["rerank_score"] == 9.0
+    assert body["hits"][0]["rerank_rank"] == 1
+    assert body["hits"][1]["rrf_score"] > 0
+
+
+def test_search_hybrid_without_rerank_does_not_call_llm(monkeypatch):
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+    monkeypatch.setattr(rag, "get_connection", lambda: fake_conn)
+    monkeypatch.setattr(rag, "register_vector", lambda conn: None)
+    monkeypatch.setattr(rag, "search_vector", lambda *args, **kwargs: [])
+    monkeypatch.setattr(rag, "search_keyword", lambda *args, **kwargs: [])
+    monkeypatch.setattr(rag, "llm_rerank", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("不应调用 LLM 重排")))
+
+    resp = client.post(
+        "/rag/search/hybrid",
+        json={"doc_id": "demo", "query": "ef_search"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["hits"] == []

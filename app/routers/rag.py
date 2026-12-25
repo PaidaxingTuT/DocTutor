@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from app.rag import service
 from app.rag.fusion import rrf_fuse
 from app.rag.parsers import ParsedDocument, ParserFactory
+from app.rag.rerank import llm_rerank
 from app.rag.store import get_connection, search_keyword, search_vector
 
 router = APIRouter(prefix="/rag", tags=["rag"])
@@ -42,6 +43,8 @@ class SearchRequest(BaseModel):
 class HybridSearchRequest(SearchRequest):
     candidate_k: int = Field(default=20, ge=1, le=100)
     rrf_k: int = Field(default=60, ge=1, le=1000)
+    rerank: bool = False
+    rerank_candidate_k: int = Field(default=10, ge=1, le=50)
 
 
 class SearchHit(BaseModel):
@@ -86,6 +89,8 @@ class HybridSearchHit(BaseModel):
     rrf_score: float
     vector_rank: int | None
     keyword_rank: int | None
+    rerank_score: float | None = None
+    rerank_rank: int | None = None
 
 
 class HybridSearchResponse(BaseModel):
@@ -186,9 +191,11 @@ def search_hybrid_document(req: HybridSearchRequest) -> HybridSearchResponse:
     hits = rrf_fuse(
         vector_hits,
         keyword_hits,
-        top_k=req.top_k,
+        top_k=req.rerank_candidate_k if req.rerank else req.top_k,
         k=req.rrf_k,
     )
+    if req.rerank:
+        hits = llm_rerank(req.query, hits)[: req.top_k]
     return HybridSearchResponse(
         doc_id=req.doc_id,
         query=req.query,
