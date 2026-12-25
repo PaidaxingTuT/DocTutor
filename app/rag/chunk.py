@@ -6,6 +6,8 @@ logger = logging.getLogger(__name__)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 LIST_ITEM_RE = re.compile(r"^(\s*)([-*+]|\d+\.)\s+")
 SENTENCE_END = ("。", "！", "？", "\n")
+TABLE_SEPARATOR_CELL_RE = re.compile(r"^:?-{3,}:?$")
+OVERLAP_SEPARATOR = "\n\n"
 
 
 def strip_frontmatter(md: str) -> tuple[str, bool]:
@@ -138,6 +140,53 @@ def parse_units(section_text: str) -> list[tuple[str, bool]]:
     return units
 
 
+def is_table_unit(text: str) -> bool:
+    """判断一个单元是否为 Markdown 表格（parse_units 会把连续 | 行归成一个单元）"""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return bool(lines) and all(line.strip().startswith("|") for line in lines)
+
+
+def _is_table_separator(line: str) -> bool:
+    cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+    return bool(cells) and all(TABLE_SEPARATOR_CELL_RE.match(cell) for cell in cells)
+
+
+def split_table_rows(text: str, max_len: int = 800) -> list[str]:
+    """把超长表格按行分组：每组重新带上表头行和分隔行，数据行不拆开。
+
+    单行加上表头仍超过 max_len 时整行成块，优先保证列语义完整，
+    避免出现缺表头或半行的残片块。
+    """
+    lines = text.splitlines()
+    if len(lines) >= 2 and _is_table_separator(lines[1]):
+        header, rows = lines[:2], lines[2:]
+    else:
+        header, rows = lines[:1], lines[1:]
+    if not rows:
+        return [text]
+
+    header_text = "\n".join(header)
+    pieces: list[str] = []
+    current_rows: list[str] = []
+    current_len = len(header_text)
+
+    def flush_rows() -> None:
+        nonlocal current_rows, current_len
+        if current_rows:
+            pieces.append("\n".join(header + current_rows))
+            current_rows = []
+            current_len = len(header_text)
+
+    for row in rows:
+        row_cost = 1 + len(row)
+        if current_rows and current_len + row_cost > max_len:
+            flush_rows()
+        current_rows.append(row)
+        current_len += row_cost
+    flush_rows()
+    return pieces
+
+
 def split_long_paragraph(text: str, max_len: int = 800) -> list[str]:
     """普通段落超过 max_len 时，按句末（。！？\\n）切分"""
     text = text.strip()
@@ -183,6 +232,12 @@ def pack_units(units: list[tuple[str, bool]], max_len: int = 800) -> list[str]:
         cur = ""
 
     for text, is_atomic in units:
+        if is_atomic and is_table_unit(text) and len(text) > max_len:
+            # 超长表格按行分组，续块重发表头与分隔行，避免整表超长或缺失列名
+            flush()
+            chunks.extend(split_table_rows(text, max_len=max_len))
+            continue
+
         if not is_atomic and len(text) > max_len:
             sub_parts = split_long_paragraph(text, max_len)
         else:
@@ -209,8 +264,66 @@ def pack_units(units: list[tuple[str, bool]], max_len: int = 800) -> list[str]:
     return chunks
 
 
+def _overlap_cut_is_safe(text: str, start: int) -> bool:
+    """判断从 start 截取的后缀是否保持 Markdown 结构完整。
+
+    普通正文允许按字符截取；代码块、表格数据行、列表项内部不允许作为起点，
+    否则续块开头会出现半个代码块、缺表头的半行表格或无头列表项。
+    """
+    if start <= 0:
+        return True
+
+    in_code = False
+    in_table = False
+    in_list = False
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        stripped = content.strip()
+        line_end = pos + len(line)
+
+        if pos <= start < line_end:
+            if start == pos:
+                if in_code or in_table:
+                    return False
+                if stripped.startswith("|"):
+                    # 表格首行（表头）起点，后续会带完整表头和分隔行
+                    return True
+                if in_list:
+                    return bool(LIST_ITEM_RE.match(content))
+                return True
+
+            if in_code or in_table or in_list:
+                return False
+            if stripped.startswith(("|", "```")):
+                return False
+            if LIST_ITEM_RE.match(content) or content.startswith((" ", "\t")):
+                return False
+            return True
+
+        if stripped.startswith("```"):
+            in_code = not in_code
+            in_table = False
+            in_list = False
+        elif in_code:
+            pass
+        elif stripped.startswith("|"):
+            in_table = True
+            in_list = False
+        else:
+            in_table = False
+            if LIST_ITEM_RE.match(content):
+                in_list = True
+            elif content.startswith((" ", "\t")):
+                pass
+            else:
+                in_list = False
+        pos = line_end
+    return True
+
+
 def add_overlap(chunks: list[dict], overlap: int = 100) -> list[dict]:
-    """从第 2 块起，给每块头部拼上一块末尾 overlap 字符（不劈开代码块）"""
+    """从第 2 块起，给每块头部拼上一块末尾 overlap 字符（不劈开原子单元）"""
     if overlap <= 0 or len(chunks) <= 1:
         return chunks
 
@@ -218,12 +331,17 @@ def add_overlap(chunks: list[dict], overlap: int = 100) -> list[dict]:
     raw_texts = [c["text"] for c in chunks]
 
     for i in range(1, len(chunks)):
-        tail = raw_texts[i - 1][-overlap:]
+        prev_text = raw_texts[i - 1]
+        tail = prev_text[-overlap:]
         # 如果末尾 overlap 刚好切在代码块里（奇数个 ```），跳过重叠以保住 AC-2
         if tail.count("```") % 2 != 0:
             continue
+        cut = len(prev_text) - len(tail)
+        if not _overlap_cut_is_safe(prev_text, cut):
+            continue
 
-        new_text = tail + chunks[i]["text"]
+        # 重叠与正文之间补空行，避免表头/正文直接粘在上一段末尾
+        new_text = f"{tail}{OVERLAP_SEPARATOR}{chunks[i]['text']}"
         chunks[i]["text"] = new_text
         chunks[i]["char_count"] = len(new_text)
         chunks[i]["has_code"] = "```" in new_text
