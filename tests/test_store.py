@@ -58,17 +58,62 @@ def test_search_vector_with_has_code_filter(monkeypatch):
 
     cur = MagicMock()
     cur.fetchall.return_value = [
-        ("索引 > HNSW", 2, 0, True, "```sql\nCREATE INDEX...\n```", 0.1234),
+        (7, "索引 > HNSW", 2, 0, True, "```sql\nCREATE INDEX...\n```", 0.1234),
     ]
     conn = MagicMock()
     conn.cursor.return_value.__enter__.return_value = cur
 
     results = store.search_vector(conn, "doc-1", "怎么建索引", top_k=3, has_code=True)
     assert len(results) == 1
+    assert results[0]["id"] == 7
     assert results[0]["heading_path"] == "索引 > HNSW"
     assert results[0]["has_code"] is True
     assert results[0]["distance"] == 0.1234
 
     sql, params = cur.execute.call_args.args
     assert "has_code = %s" in sql
+    assert "ORDER BY distance ASC, id ASC" in sql
     assert params[1:] == ["doc-1", True, 3]
+
+
+def test_search_keyword_with_has_code_filter():
+    cur = MagicMock()
+    cur.fetchall.return_value = [
+        (7, "索引 > HNSW", 2, 0, True, "SET hnsw.ef_search = 80;", 0.0607),
+    ]
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+
+    results = store.search_keyword(conn, "doc-1", "ef_search", top_k=3, has_code=True)
+    assert results == [
+        {
+            "id": 7,
+            "heading_path": "索引 > HNSW",
+            "section_index": 2,
+            "chunk_index": 0,
+            "has_code": True,
+            "content": "SET hnsw.ef_search = 80;",
+            "score": 0.0607,
+        }
+    ]
+
+    sql, params = cur.execute.call_args.args
+    assert "websearch_to_tsquery(" in sql
+    assert "regexp_replace(%s, '[._/-]+', ' ', 'g')" in sql
+    assert "tsv @@ q.query" in sql
+    assert "has_code = %s" in sql
+    assert "ORDER BY score DESC, id ASC" in sql
+    assert params == ["ef_search", "doc-1", True, 3]
+
+
+def test_search_keyword_without_has_code_filter():
+    cur = MagicMock()
+    cur.fetchall.return_value = []
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cur
+
+    assert store.search_keyword(conn, "doc-1", "ef_search", top_k=2) == []
+
+    sql, params = cur.execute.call_args.args
+    assert "has_code = %s" not in sql
+    assert params == ["ef_search", "doc-1", 2]

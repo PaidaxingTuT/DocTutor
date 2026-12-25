@@ -57,6 +57,7 @@ def test_search_success(monkeypatch):
         captured.update(doc_id=doc_id, query=query, top_k=top_k, has_code=has_code)
         return [
             {
+                "id": 7,
                 "heading_path": "索引 > HNSW",
                 "section_index": 3,
                 "chunk_index": 0,
@@ -76,5 +77,52 @@ def test_search_success(monkeypatch):
     body = resp.json()
     assert body["doc_id"] == "demo"
     assert len(body["hits"]) == 1
+    assert body["hits"][0]["id"] == 7
     assert body["hits"][0]["heading_path"] == "索引 > HNSW"
     assert captured == {"doc_id": "demo", "query": "建索引", "top_k": 3, "has_code": True}
+
+
+def test_search_keyword_success(monkeypatch):
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+    monkeypatch.setattr(rag, "get_connection", lambda: fake_conn)
+
+    captured: dict = {}
+
+    def fake_search(conn, doc_id, query, top_k=5, has_code=None):
+        captured.update(doc_id=doc_id, query=query, top_k=top_k, has_code=has_code)
+        return [
+            {
+                "id": 7,
+                "heading_path": "索引 > 查询参数",
+                "section_index": 1,
+                "chunk_index": 0,
+                "has_code": True,
+                "content": "SET hnsw.ef_search = 80;",
+                "score": 0.0607,
+            }
+        ]
+
+    monkeypatch.setattr(rag, "search_keyword", fake_search)
+
+    resp = client.post(
+        "/rag/search/keyword",
+        json={"doc_id": "demo", "query": "ef_search", "top_k": 3, "has_code": True},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "doc_id": "demo",
+        "query": "ef_search",
+        "hits": [
+            {
+                "id": 7,
+                "heading_path": "索引 > 查询参数",
+                "section_index": 1,
+                "chunk_index": 0,
+                "has_code": True,
+                "content": "SET hnsw.ef_search = 80;",
+                "score": 0.0607,
+            }
+        ],
+    }
+    assert captured == {"doc_id": "demo", "query": "ef_search", "top_k": 3, "has_code": True}

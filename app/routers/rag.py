@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from app.rag import service
 from app.rag.parsers import ParsedDocument, ParserFactory
-from app.rag.store import get_connection, search_vector
+from app.rag.store import get_connection, search_keyword, search_vector
 
 router = APIRouter(prefix="/rag", tags=["rag"])
 
@@ -39,6 +39,7 @@ class SearchRequest(BaseModel):
 
 
 class SearchHit(BaseModel):
+    id: int
     heading_path: str
     section_index: int
     chunk_index: int
@@ -51,6 +52,22 @@ class SearchResponse(BaseModel):
     doc_id: str
     query: str
     hits: list[SearchHit]
+
+
+class KeywordSearchHit(BaseModel):
+    id: int
+    heading_path: str
+    section_index: int
+    chunk_index: int
+    has_code: bool
+    content: str
+    score: float
+
+
+class KeywordSearchResponse(BaseModel):
+    doc_id: str
+    query: str
+    hits: list[KeywordSearchHit]
 
 
 # 注意：底层 psycopg 和 OpenAI 客户端是同步阻塞调用，
@@ -100,4 +117,23 @@ def search_document(req: SearchRequest) -> SearchResponse:
         doc_id=req.doc_id,
         query=req.query,
         hits=[SearchHit(**h) for h in hits],
+    )
+
+
+@router.post("/search/keyword", response_model=KeywordSearchResponse)
+def search_keyword_document(req: SearchRequest) -> KeywordSearchResponse:
+    """使用 PostgreSQL 全文检索，按词项命中与相关度返回 chunk。"""
+    with get_connection() as conn:
+        hits = search_keyword(
+            conn,
+            req.doc_id,
+            req.query,
+            top_k=req.top_k,
+            has_code=req.has_code,
+        )
+
+    return KeywordSearchResponse(
+        doc_id=req.doc_id,
+        query=req.query,
+        hits=[KeywordSearchHit(**h) for h in hits],
     )

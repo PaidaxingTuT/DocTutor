@@ -12,7 +12,7 @@ def get_connection() -> psycopg.Connection:
 
 
 def init_db(conn: psycopg.Connection) -> None:
-    """启用 pgvector 扩展、建表（兼容旧表补列）并创建 HNSW 索引"""
+    """启用 pgvector 扩展、建表（兼容旧表补列）并创建向量和全文索引"""
     embed_dim = int(settings.embed_dim)
 
     with conn.cursor() as cur:
@@ -31,7 +31,11 @@ def init_db(conn: psycopg.Connection) -> None:
                 char_count int NOT NULL DEFAULT 0,
                 has_code boolean NOT NULL DEFAULT false,
                 content text NOT NULL,
-                embedding vector({embed_dim})
+                embedding vector({embed_dim}),
+                -- 把标识符分隔符转成空格，避免 ef_search 和 hnsw.ef_search 被拆成不同词项。
+                tsv tsvector GENERATED ALWAYS AS (
+                    to_tsvector('simple', regexp_replace(content, '[._/-]+', ' ', 'g'))
+                ) STORED
             );
             """
         )
@@ -43,6 +47,14 @@ def init_db(conn: psycopg.Connection) -> None:
         cur.execute("ALTER TABLE doc_chunk ADD COLUMN IF NOT EXISTS chunk_index int NOT NULL DEFAULT 0;")
         cur.execute("ALTER TABLE doc_chunk ADD COLUMN IF NOT EXISTS char_count int NOT NULL DEFAULT 0;")
         cur.execute("ALTER TABLE doc_chunk ADD COLUMN IF NOT EXISTS has_code boolean NOT NULL DEFAULT false;")
+        cur.execute(
+            """
+            ALTER TABLE doc_chunk ADD COLUMN IF NOT EXISTS tsv tsvector
+            GENERATED ALWAYS AS (
+                to_tsvector('simple', regexp_replace(content, '[._/-]+', ' ', 'g'))
+            ) STORED;
+            """
+        )
 
         cur.execute("CREATE INDEX IF NOT EXISTS idx_doc_chunk_doc_id ON doc_chunk (doc_id);")
         # vector_cosine_ops 必须与查询时的余弦距离算子 <=> 配套，否则索引无法命中
@@ -50,6 +62,12 @@ def init_db(conn: psycopg.Connection) -> None:
             """
             CREATE INDEX IF NOT EXISTS idx_doc_chunk_embedding_hnsw
             ON doc_chunk USING hnsw (embedding vector_cosine_ops);
+            """
+        )
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_doc_chunk_tsv_gin
+            ON doc_chunk USING GIN (tsv);
             """
         )
 
@@ -124,11 +142,11 @@ def search_vector(
     where_clause = " AND ".join(conditions)
 
     sql = f"""
-        SELECT heading_path, section_index, chunk_index, has_code, content,
+        SELECT id, heading_path, section_index, chunk_index, has_code, content,
                (embedding <=> %s) AS distance
         FROM doc_chunk
         WHERE {where_clause}
-        ORDER BY distance ASC
+        ORDER BY distance ASC, id ASC
         LIMIT %s
     """
 
@@ -138,12 +156,63 @@ def search_vector(
 
     return [
         {
-            "heading_path": row[0],
-            "section_index": row[1],
-            "chunk_index": row[2],
-            "has_code": row[3],
-            "content": row[4],
-            "distance": float(row[5]),
+            "id": row[0],
+            "heading_path": row[1],
+            "section_index": row[2],
+            "chunk_index": row[3],
+            "has_code": row[4],
+            "content": row[5],
+            "distance": float(row[6]),
+        }
+        for row in rows
+    ]
+
+
+def search_keyword(
+    conn: psycopg.Connection,
+    doc_id: str,
+    query: str,
+    top_k: int = 5,
+    has_code: bool | None = None,
+) -> list[dict]:
+    """按 PostgreSQL 全文相关度检索 chunk，支持可选 has_code 元数据过滤"""
+    conditions = ["doc_id = %s", "tsv @@ q.query"]
+    params: list = [query, doc_id]
+
+    if has_code is not None:
+        conditions.append("has_code = %s")
+        params.append(has_code)
+
+    params.append(top_k)
+    where_clause = " AND ".join(conditions)
+
+    sql = f"""
+        WITH q AS (
+            SELECT websearch_to_tsquery(
+                'simple', regexp_replace(%s, '[._/-]+', ' ', 'g')
+            ) AS query
+        )
+        SELECT id, heading_path, section_index, chunk_index, has_code, content,
+               ts_rank(tsv, q.query) AS score
+        FROM doc_chunk, q
+        WHERE {where_clause}
+        ORDER BY score DESC, id ASC
+        LIMIT %s
+    """
+
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+
+    return [
+        {
+            "id": row[0],
+            "heading_path": row[1],
+            "section_index": row[2],
+            "chunk_index": row[3],
+            "has_code": row[4],
+            "content": row[5],
+            "score": float(row[6]),
         }
         for row in rows
     ]
