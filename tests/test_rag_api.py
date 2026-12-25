@@ -126,3 +126,50 @@ def test_search_keyword_success(monkeypatch):
         ],
     }
     assert captured == {"doc_id": "demo", "query": "ef_search", "top_k": 3, "has_code": True}
+
+
+def test_search_hybrid_success(monkeypatch):
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+    monkeypatch.setattr(rag, "get_connection", lambda: fake_conn)
+    monkeypatch.setattr(rag, "register_vector", lambda conn: None)
+
+    calls: dict = {}
+
+    def fake_vector(conn, doc_id, query, top_k=5, has_code=None):
+        calls["vector"] = (doc_id, query, top_k, has_code)
+        return [
+            {"id": 7, "heading_path": "章节7", "section_index": 1, "chunk_index": 0, "has_code": True, "content": "七", "distance": 0.1},
+            {"id": 8, "heading_path": "章节8", "section_index": 2, "chunk_index": 0, "has_code": True, "content": "八", "distance": 0.2},
+        ]
+
+    def fake_keyword(conn, doc_id, query, top_k=5, has_code=None):
+        calls["keyword"] = (doc_id, query, top_k, has_code)
+        return [
+            {"id": 8, "heading_path": "章节8", "section_index": 2, "chunk_index": 0, "has_code": True, "content": "八", "score": 0.9},
+            {"id": 9, "heading_path": "章节9", "section_index": 3, "chunk_index": 0, "has_code": True, "content": "九", "score": 0.8},
+        ]
+
+    monkeypatch.setattr(rag, "search_vector", fake_vector)
+    monkeypatch.setattr(rag, "search_keyword", fake_keyword)
+
+    resp = client.post(
+        "/rag/search/hybrid",
+        json={"doc_id": "demo", "query": "ef_search", "top_k": 2, "has_code": True, "candidate_k": 8, "rrf_k": 30},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [hit["id"] for hit in body["hits"]] == [8, 7]
+    assert body["hits"][0] == {
+        "id": 8,
+        "heading_path": "章节8",
+        "section_index": 2,
+        "chunk_index": 0,
+        "has_code": True,
+        "content": "八",
+        "rrf_score": 1 / 32 + 1 / 31,
+        "vector_rank": 2,
+        "keyword_rank": 1,
+    }
+    assert calls["vector"] == ("demo", "ef_search", 8, True)
+    assert calls["keyword"] == ("demo", "ef_search", 8, True)

@@ -6,6 +6,7 @@ from pgvector.psycopg import register_vector
 from pydantic import BaseModel, Field
 
 from app.rag import service
+from app.rag.fusion import rrf_fuse
 from app.rag.parsers import ParsedDocument, ParserFactory
 from app.rag.store import get_connection, search_keyword, search_vector
 
@@ -38,6 +39,11 @@ class SearchRequest(BaseModel):
     has_code: bool | None = None
 
 
+class HybridSearchRequest(SearchRequest):
+    candidate_k: int = Field(default=20, ge=1, le=100)
+    rrf_k: int = Field(default=60, ge=1, le=1000)
+
+
 class SearchHit(BaseModel):
     id: int
     heading_path: str
@@ -68,6 +74,24 @@ class KeywordSearchResponse(BaseModel):
     doc_id: str
     query: str
     hits: list[KeywordSearchHit]
+
+
+class HybridSearchHit(BaseModel):
+    id: int
+    heading_path: str
+    section_index: int
+    chunk_index: int
+    has_code: bool
+    content: str
+    rrf_score: float
+    vector_rank: int | None
+    keyword_rank: int | None
+
+
+class HybridSearchResponse(BaseModel):
+    doc_id: str
+    query: str
+    hits: list[HybridSearchHit]
 
 
 # 注意：底层 psycopg 和 OpenAI 客户端是同步阻塞调用，
@@ -136,4 +160,37 @@ def search_keyword_document(req: SearchRequest) -> KeywordSearchResponse:
         doc_id=req.doc_id,
         query=req.query,
         hits=[KeywordSearchHit(**h) for h in hits],
+    )
+
+
+@router.post("/search/hybrid", response_model=HybridSearchResponse)
+def search_hybrid_document(req: HybridSearchRequest) -> HybridSearchResponse:
+    """同时执行向量检索和关键词检索，再用 RRF 按排名融合。"""
+    with get_connection() as conn:
+        register_vector(conn)
+        vector_hits = search_vector(
+            conn,
+            req.doc_id,
+            req.query,
+            top_k=req.candidate_k,
+            has_code=req.has_code,
+        )
+        keyword_hits = search_keyword(
+            conn,
+            req.doc_id,
+            req.query,
+            top_k=req.candidate_k,
+            has_code=req.has_code,
+        )
+
+    hits = rrf_fuse(
+        vector_hits,
+        keyword_hits,
+        top_k=req.top_k,
+        k=req.rrf_k,
+    )
+    return HybridSearchResponse(
+        doc_id=req.doc_id,
+        query=req.query,
+        hits=[HybridSearchHit(**h) for h in hits],
     )

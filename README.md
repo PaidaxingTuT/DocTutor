@@ -9,6 +9,7 @@ DocTutor 是一个面向技术文档的入库与检索服务，基于 FastAPI、
 - 文档切块向量化，并写入 pgvector
 - 向量检索
 - PostgreSQL 全文关键词检索
+- 向量检索与关键词检索的 RRF 混合融合
 - 按 `doc_id`、`has_code` 过滤检索结果
 
 当前检索接口返回匹配的原文块，不生成自然语言回答。
@@ -24,6 +25,7 @@ DocTutor 是一个面向技术文档的入库与检索服务，基于 FastAPI、
 | 向量存储 | 使用 pgvector 的 `vector` 列和 HNSW 余弦距离索引 |
 | 向量检索 | 计算问题向量与文档块的余弦距离，返回最相近的块 |
 | 关键词检索 | 使用 PostgreSQL `tsvector` 全文索引和 GIN 索引，返回相关度最高的块 |
+| 混合检索 | 同时执行向量检索和关键词检索，按 RRF 排名融合两路结果 |
 | 元数据过滤 | 支持按文档 `doc_id` 和是否含代码围栏 `has_code` 过滤 |
 
 ## 快速开始
@@ -265,6 +267,74 @@ JSON
 - 生成全文索引和查询时都会把 `.`、`_`、`/`、`-` 转成空格，便于匹配 `ef_search`、`doc_chunk` 等技术标识符。
 - 中文按连续词组匹配，完整中文句子通常可以匹配，局部词搜索可能无法命中。
 
+### `POST /rag/search/hybrid`
+
+混合检索。在同一个数据库连接中分别执行向量检索和关键词检索，再用 RRF（Reciprocal Rank Fusion）按排名融合两路结果。
+
+请求参数在向量检索参数的基础上增加：
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `doc_id` | string | 是 | - | 限定检索的文档 |
+| `query` | string | 是 | - | 查询问题 |
+| `top_k` | int | 否 | `5` | 融合后返回数量，范围 1～20 |
+| `has_code` | bool/null | 否 | `null` | 同向量/关键词检索 |
+| `candidate_k` | int | 否 | `20` | 每一路各自召回的候选数量，范围 1～100 |
+| `rrf_k` | int | 否 | `60` | RRF 公式中的平滑参数，范围 1～1000 |
+
+RRF 公式：
+
+\[
+\text{rrf\_score}(d)=\sum_{r\in\{\text{vector},\text{keyword}\}}\frac{1}{rrf\_k+\text{rank}_r(d)}
+\]
+
+- 两路命中同一个块时，分数相加。
+- 只命中一路的块仍然保留。
+- 按 `rrf_score` 降序排序，同分按 `id` 升序。
+- 最终结果只保留前 `top_k` 条。
+- 只有向量检索会调用 Embedding，关键词检索不会额外调用模型。
+
+示例：
+
+```bash
+curl -sS http://127.0.0.1:8000/rag/search/hybrid --json @- <<'JSON'
+{
+  "doc_id": "demo-hnsw",
+  "query": "ef_search 怎么设置",
+  "top_k": 5,
+  "has_code": true,
+  "candidate_k": 20,
+  "rrf_k": 60
+}
+JSON
+```
+
+响应：
+
+```json
+{
+  "doc_id": "demo-hnsw",
+  "query": "ef_search 怎么设置",
+  "hits": [
+    {
+      "id": 3,
+      "heading_path": "索引 > 查询参数",
+      "section_index": 1,
+      "chunk_index": 0,
+      "has_code": true,
+      "content": "## 查询参数\n\n```sql\nSET hnsw.ef_search = 80;\n```",
+      "rrf_score": 0.0325,
+      "vector_rank": 1,
+      "keyword_rank": 1
+    }
+  ]
+}
+```
+
+- `rrf_score` 是融合后的排名分数，不与原来的 `distance` 或 `score` 直接比较。
+- `vector_rank` 和 `keyword_rank` 表示该块在对应一路中的排名，未命中时为 `null`。
+- 混合检索结果不返回原始 `distance` 或 `score`。
+
 ## 数据处理流程
 
 ### 文件入库
@@ -338,6 +408,24 @@ ts_rank(tsv, query) 排序
 返回 KeywordSearchResponse
 ```
 
+### 混合检索
+
+```text
+POST /rag/search/hybrid
+  ↓
+search_hybrid_document()
+  ↓
+同一个数据库连接
+  ├── search_vector()    → 向量 Top candidate_k
+  └── search_keyword()   → 关键词 Top candidate_k
+  ↓
+rrf_fuse() 按 id 去重、累加 1 / (rrf_k + rank)
+  ↓
+按 rrf_score DESC, id ASC 截取 top_k
+  ↓
+返回 HybridSearchResponse
+```
+
 ## 数据库结构
 
 当前使用一张 `doc_chunk` 表保存切块、元数据和索引字段：
@@ -380,7 +468,8 @@ uv run --locked --env-file .env.example python -m pytest -q
 - 向量化分批处理与向量顺序还原
 - 向量索引字段、关键词索引字段写入
 - 向量检索和关键词检索的过滤与排序 SQL
-- FastAPI 入库、检索和参数校验接口
+- RRF 融合的排名计算、去重、同分排序和截断
+- FastAPI 入库、向量/关键词/混合检索和参数校验接口
 
 ## 项目结构
 
@@ -406,6 +495,7 @@ DocTutor/
 │       │   └── schemas.py      # ParsedDocument
 │       ├── chunk.py            # 结构感知切块
 │       ├── embed.py            # Embedding 调用
+│       ├── fusion.py           # RRF 混合检索融合
 │       ├── service.py          # 公共入库流程
 │       └── store.py            # PostgreSQL/pgvector 存储与检索
 ├── scripts/
@@ -416,6 +506,7 @@ DocTutor/
 │   ├── test_parser_factory.py
 │   ├── test_ingest_file.py
 │   ├── test_store.py
+│   ├── test_fusion.py
 │   ├── test_rag_api.py
 │   ├── test_health.py
 │   └── test_errors.py
