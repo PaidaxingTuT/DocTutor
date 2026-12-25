@@ -1,66 +1,118 @@
 # DocTutor
 
-DocTutor 面向技术文档学习。当前可以上传讲义或直接提交 Markdown，再用自然语言或精确词项从指定文档里找出相关段落和代码。向量检索返回余弦距离，关键词检索返回全文相关度。
+DocTutor 是一个面向技术文档的入库与检索服务，基于 FastAPI、PostgreSQL 和 pgvector。
 
-**当前进度为 V1 的文档入库、向量检索与关键词检索。** RRF 融合、重排、顺序讲解和出题判分仍在规划中。
+当前已经实现：
 
-- 想先看到结果，可以从下面的离线测试或接口示例开始。
-- 想跟着代码读一遍，见 [从 TXT 和 Excel 上传到向量与关键词检索](docs/rag.md)。文中用同一份 Excel 对比了两种 `overlap` 设置。
+- 多格式文档解析：Markdown、TXT、DOCX、XLSX、HTML、文本型 PDF
+- 按 Markdown 结构切块，支持标题层级、代码块、表格和列表
+- 文档切块向量化，并写入 pgvector
+- 向量检索
+- PostgreSQL 全文关键词检索
+- 按 `doc_id`、`has_code` 过滤检索结果
 
-## 先跑离线测试
+当前检索接口返回匹配的原文块，不生成自然语言回答。
 
-使用 Python 3.12 或更高版本和 [uv](https://docs.astral.sh/uv/)。以下命令在仓库根目录执行，Shell 示例使用 Bash 或 Git Bash。
+## 功能概览
+
+| 能力 | 说明 |
+| --- | --- |
+| 文档上传 | 支持 JSON 提交 Markdown 正文，或上传本地文件 |
+| 格式解析 | 根据文件后缀选择解析器，统一转成文本或 Markdown |
+| 结构切块 | 保留标题路径、代码块、表格等结构，控制块长度并支持块间重叠 |
+| 向量化 | 调用 OpenAI 兼容的 Embedding 接口，为每个切块生成向量 |
+| 向量存储 | 使用 pgvector 的 `vector` 列和 HNSW 余弦距离索引 |
+| 向量检索 | 计算问题向量与文档块的余弦距离，返回最相近的块 |
+| 关键词检索 | 使用 PostgreSQL `tsvector` 全文索引和 GIN 索引，返回相关度最高的块 |
+| 元数据过滤 | 支持按文档 `doc_id` 和是否含代码围栏 `has_code` 过滤 |
+
+## 快速开始
+
+### 环境要求
+
+- Python 3.12 或更高版本
+- [uv](https://docs.astral.sh/uv/)
+- PostgreSQL，并安装 pgvector 扩展
+
+### 安装依赖和运行测试
+
+在仓库根目录执行。示例命令使用 Bash 或 Git Bash。
 
 ```bash
 uv sync --locked
 uv run --locked --env-file .env.example python -m pytest -q
 ```
 
-首次安装依赖需要访问包源。测试使用内存生成的 Office 和 PDF 样例，数据库与模型调用由测试替身代替。只跑测试无需配置真实密钥或启动数据库。
+测试使用内存生成的 Office/PDF 样例和测试替身，不需要连接真实数据库或调用真实模型即可运行。
 
-## 启动本地服务
+### 配置环境变量
 
-### 1. 准备配置
-
-准备一个已安装 pgvector 的 PostgreSQL 实例，并提前创建目标数据库。首次入库时，程序会尝试启用 `vector` 扩展、创建或补齐 `doc_chunk` 表并创建索引。数据库账号需要相应权限。
-
-如果还没有 `.env`，从 [配置模板](.env.example) 复制一份。已有配置可直接沿用。
+复制配置模板：
 
 ```bash
-if [ ! -e .env ]; then cp .env.example .env; fi
+cp .env.example .env
 ```
 
-| 配置项 | 如何填写 |
+`.env` 已被 `.gitignore` 忽略，不会提交到仓库。
+
+| 配置项 | 说明 |
 | --- | --- |
-| `APP_NAME`、`APP_ENV` | 本地开发可保留模板值，`/health` 会返回它们。 |
-| `DATABASE_URL` | 指向目标库的 PostgreSQL 连接串，核对用户名、密码、主机、端口和库名。 |
-| `EMBED_BASE_URL`、`EMBED_API_KEY` | 提供 OpenAI 兼容 Embeddings 接口的服务地址和凭证。 |
-| `EMBED_MODEL`、`EMBED_DIM` | 默认 `BAAI/bge-m3` 和 `1024`。维度要与模型输出和库中 `embedding` 列一致。 |
-| `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` | 配置加载时要求这些键存在。当前接口只使用 Embedding，保留模板中的聊天模型配置即可。 |
+| `APP_NAME` | 应用名称，健康检查会返回 |
+| `APP_ENV` | 环境标识，例如 `dev` |
+| `DATABASE_URL` | PostgreSQL 连接串，需要指向已安装 pgvector 的数据库 |
+| `EMBED_API_KEY` | Embedding 服务 API Key |
+| `EMBED_BASE_URL` | OpenAI 兼容的 Embedding 服务地址 |
+| `EMBED_MODEL` | Embedding 模型，默认 `BAAI/bge-m3` |
+| `EMBED_DIM` | 向量维度，默认 `1024`，需要与模型输出及数据库列一致 |
+| `LLM_API_KEY` | 配置加载要求存在；当前文档接口不使用聊天模型 |
+| `LLM_BASE_URL` | 配置加载要求存在；当前文档接口不使用聊天模型 |
+| `LLM_MODEL` | 配置加载要求存在；当前文档接口不使用聊天模型 |
 
-**数据去向**　入库会把切块正文发送给配置的 Embedding 服务，向量检索会发送查询文本；关键词检索只查询 PostgreSQL，不调用 Embedding。确认服务可以处理这些内容，并留意调用费用。当前上传接口一次读取整个文件，建议在本机用可信的小文件试跑。
+入库时，切块正文会发送给配置的 Embedding 服务；向量检索时，查询文本会发送给 Embedding 服务。关键词检索只访问 PostgreSQL，不调用 Embedding。
 
-### 2. 启动并检查服务
+### 启动服务
 
 ```bash
 uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-打开 [Swagger UI](http://127.0.0.1:8000/docs)，或在另一个终端运行下面的命令。
+启动后可以访问：
+
+- Swagger UI：<http://127.0.0.1:8000/docs>
+- 健康检查：<http://127.0.0.1:8000/health>
 
 ```bash
 curl -sS http://127.0.0.1:8000/health
 ```
 
-模板配置下会返回 `{"status":"ok","app":"DocTutor","env":"dev"}`。健康检查只读取应用配置。要验证数据库和 Embedding 服务，请按下方顺序先入库再检索。
+配置正常时返回类似：
 
-## 跑通一次入库与检索
+```json
+{"status":"ok","app":"DocTutor","env":"dev"}
+```
 
-以下示例使用 curl 7.82 或更高版本。**重复使用同一 `doc_id` 会替换这个 ID 下的全部旧块**，试跑时请选用未占用的 ID。文件名不参与替换判断。
+> 第一次入库时，服务会调用 `init_db()` 尝试启用 `vector` 扩展、创建 `doc_chunk` 表及索引。数据库账号需要具备相应权限。检索接口本身不会建表或补列，因此新库或旧表需要先执行一次入库。
 
-### 1. 提交 Markdown
+## 接口说明
 
-示例包含两节，第二节有一段 SQL。设置 `overlap=0` 可以单独观察每一节的内容。
+### `GET /health`
+
+返回应用状态、应用名称和环境标识。
+
+### `POST /rag/ingest`
+
+直接提交 Markdown 正文入库。相同的 `doc_id` 会替换原有切块，不同 `doc_id` 可以并存。
+
+请求体为 JSON：
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `doc_id` | string | 是 | - | 文档唯一标识，不能为空 |
+| `content` | string | 是 | - | Markdown 正文，不能为空 |
+| `max_len` | int | 否 | `800` | 单块目标长度，范围 100～4000 |
+| `overlap` | int | 否 | `100` | 相邻块重叠字符数，范围 0～500 |
+
+示例：
 
 ```bash
 curl -sS http://127.0.0.1:8000/rag/ingest --json @- <<'JSON'
@@ -72,11 +124,70 @@ curl -sS http://127.0.0.1:8000/rag/ingest --json @- <<'JSON'
 JSON
 ```
 
+响应：
+
 ```json
 {"doc_id":"demo-hnsw","chunks_inserted":2}
 ```
 
-### 2. 只查含代码的块
+### `POST /rag/ingest/file`
+
+上传本地文件并入库，使用 `multipart/form-data`。
+
+| 字段 | 类型 | 必填 | 默认值 |
+| --- | --- | --- | --- |
+| `file` | 文件 | 是 | - |
+| `doc_id` | string | 是 | - |
+| `max_len` | int | 否 | `800` |
+| `overlap` | int | 否 | `100` |
+
+支持的扩展名（忽略大小写）：
+
+| 格式 | 解析方式 |
+| --- | --- |
+| `.md`、`.markdown` | 保留 Markdown 文本 |
+| `.txt` | UTF-8 文本解码 |
+| `.docx` | MarkItDown 转 Markdown |
+| `.xlsx` | MarkItDown 转 Markdown，工作表名作为二级标题 |
+| `.html`、`.htm` | MarkItDown 转 Markdown |
+| `.pdf` | pypdf 提取文本，仅支持可提取文字的 PDF |
+
+示例：
+
+```bash
+curl -sS http://127.0.0.1:8000/rag/ingest/file \
+  --form-string 'doc_id=demo-sheet' \
+  --form-string 'overlap=0' \
+  -F 'file=@index.xlsx'
+```
+
+响应除 `doc_id`、`chunks_inserted` 外，还包含：
+
+```json
+{
+  "doc_id": "demo-sheet",
+  "chunks_inserted": 2,
+  "filename": "index.xlsx",
+  "source_type": "xlsx",
+  "parser_name": "markitdown",
+  "metadata": {}
+}
+```
+
+PDF 的 `metadata` 会包含 `page_count`。
+
+### `POST /rag/search`
+
+向量检索。请求体为 JSON：
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `doc_id` | string | 是 | - | 限定检索的文档 |
+| `query` | string | 是 | - | 查询问题 |
+| `top_k` | int | 否 | `5` | 返回数量，范围 1～20 |
+| `has_code` | bool/null | 否 | `null` | `true` 只查含代码围栏的块，`false` 只查不含代码围栏的块，省略或 `null` 不限制 |
+
+示例：
 
 ```bash
 curl -sS http://127.0.0.1:8000/rag/search --json @- <<'JSON'
@@ -89,11 +200,33 @@ curl -sS http://127.0.0.1:8000/rag/search --json @- <<'JSON'
 JSON
 ```
 
-上例只有一块含代码。检查 `hits[0].heading_path` 是否为 `索引 > 查询参数`，以及 `content` 中是否包含 `SET hnsw.ef_search = 80;`。`distance` 是余弦距离，越小越相近，具体数值取决于模型。接口直接返回检索到的块。
+返回命中块：
 
-### 3. 关键词检索
+```json
+{
+  "doc_id": "demo-hnsw",
+  "query": "怎样调整 HNSW 查询参数？",
+  "hits": [
+    {
+      "id": 3,
+      "heading_path": "索引 > 查询参数",
+      "section_index": 1,
+      "chunk_index": 0,
+      "has_code": true,
+      "content": "## 查询参数\n\n```sql\nSET hnsw.ef_search = 80;\n```",
+      "distance": 0.42
+    }
+  ]
+}
+```
 
-关键词检索适合查找参数名、报错信息、版本号等精确标识符。它不调用 Embedding，只按 PostgreSQL 全文相关度排序，`score` 越大越相关。
+- `distance` 是余弦距离，越小越相近，具体数值取决于 Embedding 模型。
+- 没有命中时返回 `hits: []`。
+- `id` 是数据库中的块主键。
+
+### `POST /rag/search/keyword`
+
+关键词检索。请求参数与向量检索相同，但命中结果返回 `score` 而不是 `distance`。
 
 ```bash
 curl -sS http://127.0.0.1:8000/rag/search/keyword --json @- <<'JSON'
@@ -106,44 +239,199 @@ curl -sS http://127.0.0.1:8000/rag/search/keyword --json @- <<'JSON'
 JSON
 ```
 
-响应格式与向量检索相同，但命中里使用 `score` 而不是 `distance`。当前使用 PostgreSQL `simple` 配置，会把 `.`、`_`、`/`、`-` 转成空格后再匹配，因此 `ef_search` 这类标识符可以命中；中文按连续词组匹配，拆词能力有限，例如文档中是“中文分词怎么配置”，单独搜索“配置”可能没有结果。
+响应：
 
-### 4. 上传本地文件
-
-在当前目录准备一份 `index.xlsx`，可以用[双工作表示例](docs/rag.md#先观察两个文件)生成。也可以在 Swagger UI 中选择文件。文件上传使用 `multipart/form-data`，每次提交一个 `file`。
-
-```bash
-curl -sS http://127.0.0.1:8000/rag/ingest/file \
-  --form-string 'doc_id=demo-sheet' \
-  --form-string 'overlap=0' \
-  -F 'file=@index.xlsx'
+```json
+{
+  "doc_id": "demo-hnsw",
+  "query": "ef_search",
+  "hits": [
+    {
+      "id": 3,
+      "heading_path": "索引 > 查询参数",
+      "section_index": 1,
+      "chunk_index": 0,
+      "has_code": true,
+      "content": "## 查询参数\n\n```sql\nSET hnsw.ef_search = 80;\n```",
+      "score": 0.0991
+    }
+  ]
+}
 ```
 
-响应包含 `doc_id`、`chunks_inserted`、`filename`、`source_type`、`parser_name` 和 `metadata`。再次调用 `/rag/search` 时使用 `demo-sheet`，省略 `has_code` 即可检索表格正文。
+- 关键词检索不调用 Embedding。
+- `score` 越大越相关。
+- 当前使用 PostgreSQL `simple` 分词配置。
+- 生成全文索引和查询时都会把 `.`、`_`、`/`、`-` 转成空格，便于匹配 `ef_search`、`doc_chunk` 等技术标识符。
+- 中文按连续词组匹配，完整中文句子通常可以匹配，局部词搜索可能无法命中。
 
-## 接口速查
+## 数据处理流程
 
-| 方法与路径 | 必填参数 | 可选参数与默认值 |
+### 文件入库
+
+```text
+上传文件
+  ↓
+POST /rag/ingest/file
+  ↓
+ParserFactory.create() 根据文件后缀选择解析器
+  ↓
+BaseParser.parse()
+  ↓
+具体解析器 -> ParsedDocument
+  ↓
+service.ingest_document()
+  ↓
+build_chunks() 生成带元数据的 chunk
+  ↓
+insert_chunks()
+  ├── embed_texts() 生成向量
+  └── 写入 doc_chunk
+```
+
+直接调用 `POST /rag/ingest` 时，Markdown 正文已经是解析后的文本，会跳过解析器，直接进入 `service.ingest_document()`。
+
+### 文档切块
+
+切块逻辑位于 `app/rag/chunk.py`：
+
+1. `strip_frontmatter()` 去掉文首 `---` 包裹的 frontmatter。
+2. `split_by_heading()` 按标题层级生成章节和 `heading_path` 面包屑路径。
+3. `parse_units()` 将代码块、Markdown 表格和列表保留为整体单元。
+4. 普通长段落由 `split_long_paragraph()` 优先按句号、问号、感叹号或换行切分。
+5. 超过 `max_len` 的表格由 `split_table_rows()` 按数据行分组，续块重新带表头行和分隔行。
+6. `add_overlap()` 从第二块开始尝试添加前一块末尾内容作为重叠，并在中间补空行。
+
+没有标题的内容会归入 `(untitled)`。代码块、列表和单行超长的表格块可能超过 `max_len`，这是为了保证块内结构完整。
+
+### 向量检索
+
+```text
+POST /rag/search
+  ↓
+search_document()
+  ↓
+register_vector(conn)
+  ↓
+search_vector()
+  ↓
+embed_texts([query]) 生成问题向量
+  ↓
+embedding <=> 查询向量，按 distance ASC 排序
+  ↓
+返回 SearchResponse
+```
+
+### 关键词检索
+
+```text
+POST /rag/search/keyword
+  ↓
+search_keyword_document()
+  ↓
+search_keyword()
+  ↓
+websearch_to_tsquery('simple', ...) + tsv @@ query
+  ↓
+ts_rank(tsv, query) 排序
+  ↓
+返回 KeywordSearchResponse
+```
+
+## 数据库结构
+
+当前使用一张 `doc_chunk` 表保存切块、元数据和索引字段：
+
+| 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `GET /health` | 无 | 无 |
-| `POST /rag/ingest` | JSON 中的 `doc_id`、`content` | `max_len=800`、`overlap=100` |
-| `POST /rag/ingest/file` | 表单中的 `doc_id`、`file` | `max_len=800`、`overlap=100` |
-| `POST /rag/search` | JSON 中的 `doc_id`、`query` | `top_k=5`、`has_code=null` |
-| `POST /rag/search/keyword` | JSON 中的 `doc_id`、`query` | `top_k=5`、`has_code=null` |
+| `id` | bigserial | 数据库主键 |
+| `doc_id` | text | 文档唯一标识 |
+| `source_type` | text | 来源格式，如 `markdown`、`pdf`、`xlsx` |
+| `filename` | text | 上传文件名；直接提交 Markdown 时为空 |
+| `heading_path` | text | 标题面包屑路径 |
+| `section_index` | int | 章节目录序号 |
+| `chunk_index` | int | 当前章节内的块序号 |
+| `char_count` | int | 块字符数 |
+| `has_code` | boolean | 是否包含代码围栏 |
+| `content` | text | 最终块正文 |
+| `embedding` | vector | 块向量，维度为 `EMBED_DIM` |
+| `tsv` | tsvector | 由 `content` 自动生成的全文检索向量 |
 
-- `max_len` 范围为 100–4000 字符，`overlap` 范围为 0–500 字符。超长表格按行分组并重发表头与分隔行；单行超长的表格块、代码块、列表和重叠内容仍可能让最终块超过 `max_len`。
-- `top_k` 范围为 1–20。`has_code` 为 `true` 时只查含代码围栏的块，`false` 时只查不含围栏的块，省略或传 `null` 时两类都查。
-- 向量检索和关键词检索的命中都包含 `id`、`heading_path`、`section_index`、`chunk_index`、`has_code`、`content`；向量检索额外返回 `distance`，关键词检索额外返回 `score`。
-- 文件扩展名忽略大小写。支持 UTF-8 的 `.txt`、`.md`、`.markdown`，以及 `.docx`、`.xlsx`、`.html`、`.htm` 和文本型 `.pdf`。旧版 `.doc`、`.xls` 和扫描件 OCR 暂未支持。
+已创建的索引：
 
-## 常见问题
+- `idx_doc_chunk_doc_id`：按 `doc_id` 过滤
+- `idx_doc_chunk_embedding_hnsw`：HNSW + `vector_cosine_ops`，用于余弦距离向量检索
+- `idx_doc_chunk_tsv_gin`：GIN，用于关键词全文检索
 
-| 现象 | 排查方法 |
-| --- | --- |
-| `400`，`error.code` 为 `empty_document`、`invalid_encoding` 或 `invalid_document` | 检查有效正文、TXT 或 Markdown 的 UTF-8 编码和文件是否损坏。只有 frontmatter 的 Markdown 也会被拒绝。 |
-| `400`，`encrypted_pdf` 或 `pdf_no_text` | 先解除 PDF 加密，或对扫描件进行 OCR。当前使用 pypdf 提取文字。 |
-| `415`，`unsupported_file_type` | 检查文件的最后一个扩展名。旧版 Office 文件请先另存为受支持的格式。 |
-| `422`，响应中有 `detail` | 按 `detail[].loc` 检查参数名、范围，以及 JSON 和表单是否用对。 |
-| `/health` 正常，首次检索却报数据库错误 | 新库先执行一次入库。检索不会建表、启用扩展或补全文索引列；已有旧表也要先入库一次触发 `init_db()`。 |
-| 关键词检索搜不到中文词 | 当前使用 PostgreSQL `simple` 配置，中文按连续词组匹配，拆词能力有限。精确英文标识符如 `ef_search`、`doc_chunk` 可以匹配，完整中文句子通常可以匹配。 |
-| 更换模型后向量维度不匹配 | 修改 `EMBED_DIM` 不会改变已有列的维度。先准备匹配的表结构，再用新模型重新嵌入文档。 |
+`init_db()` 还会对旧表使用 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` 补齐缺少的列。
+
+## 测试
+
+运行全部离线测试：
+
+```bash
+uv run --locked --env-file .env.example python -m pytest -q
+```
+
+当前测试覆盖：
+
+- Markdown 结构切块、标题栈、代码块、表格拆行和重叠边界
+- 多格式解析器选择和上传接口
+- 向量化分批处理与向量顺序还原
+- 向量索引字段、关键词索引字段写入
+- 向量检索和关键词检索的过滤与排序 SQL
+- FastAPI 入库、检索和参数校验接口
+
+## 项目结构
+
+```text
+DocTutor/
+├── app/
+│   ├── main.py                 # FastAPI 应用和路由注册
+│   ├── config.py               # 环境变量配置
+│   ├── core/
+│   │   ├── errors.py           # 统一业务错误
+│   │   └── log.py              # 日志配置
+│   ├── routers/
+│   │   ├── health.py           # 健康检查
+│   │   └── rag.py              # 入库和检索接口
+│   └── rag/
+│       ├── parsers/
+│       │   ├── base.py         # 解析器基类
+│       │   ├── factory.py      # 解析器工厂
+│       │   ├── markdown.py     # Markdown 解析
+│       │   ├── text.py         # TXT 解析
+│       │   ├── markitdown.py   # DOCX/XLSX/HTML 解析
+│       │   ├── pdf.py          # PDF 解析
+│       │   └── schemas.py      # ParsedDocument
+│       ├── chunk.py            # 结构感知切块
+│       ├── embed.py            # Embedding 调用
+│       ├── service.py          # 公共入库流程
+│       └── store.py            # PostgreSQL/pgvector 存储与检索
+├── scripts/
+│   ├── embedding.py            # Embedding 调用示例
+│   └── ingest_demo.py          # 本地入库/检索演示脚本
+├── tests/
+│   ├── test_chunk.py
+│   ├── test_parser_factory.py
+│   ├── test_ingest_file.py
+│   ├── test_store.py
+│   ├── test_rag_api.py
+│   ├── test_health.py
+│   └── test_errors.py
+├── .env.example
+├── pyproject.toml
+└── uv.lock
+```
+
+## 当前限制
+
+- 只返回检索到的原文块，不生成总结或教学回答。
+- PDF 仅支持可提取文字的文本型 PDF；加密 PDF 或没有可提取文字的 PDF 会返回错误。
+- 不支持旧版 `.doc`、`.xls`。
+- 关键词检索使用 PostgreSQL `simple` 配置，中文局部词匹配能力有限。
+- 代码围栏、列表和单行超长表格可能使最终块超过 `max_len`。
+- `overlap` 当前可能跨章节或跨工作表带入上一块内容；需要每张工作表独立时，上传参数传 `overlap=0`。
+- 上传接口会一次读取整个文件到内存，当前没有文件大小限制。
+- 更换 Embedding 模型或修改 `EMBED_DIM` 后，已有向量需要重新生成，并确保数据库列维度匹配。
+- 检索不会自动初始化数据库；新库或旧表需要先执行一次入库触发 `init_db()`。
