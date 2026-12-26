@@ -221,7 +221,7 @@ def test_search_hybrid_with_rerank_success(monkeypatch):
             {**hits[1], "rerank_score": 7.0, "rerank_rank": 3},
         ]
 
-    monkeypatch.setattr(rag, "llm_rerank", fake_rerank)
+    monkeypatch.setattr(rag, "rerank_hits", fake_rerank)
 
     resp = client.post(
         "/rag/search/hybrid",
@@ -245,14 +245,14 @@ def test_search_hybrid_with_rerank_success(monkeypatch):
     assert body["hits"][1]["rrf_score"] > 0
 
 
-def test_search_hybrid_without_rerank_does_not_call_llm(monkeypatch):
+def test_search_hybrid_without_rerank_does_not_call_reranker(monkeypatch):
     fake_conn = MagicMock()
     fake_conn.__enter__.return_value = fake_conn
     monkeypatch.setattr(rag, "get_connection", lambda: fake_conn)
     monkeypatch.setattr(rag, "register_vector", lambda conn: None)
     monkeypatch.setattr(rag, "search_vector", lambda *args, **kwargs: [])
     monkeypatch.setattr(rag, "search_keyword", lambda *args, **kwargs: [])
-    monkeypatch.setattr(rag, "llm_rerank", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("不应调用 LLM 重排")))
+    monkeypatch.setattr(rag, "rerank_hits", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("不应调用重排服务")))
 
     resp = client.post(
         "/rag/search/hybrid",

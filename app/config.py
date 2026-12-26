@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     embed_model: str = "BAAI/bge-m3"
     embed_dim: int = 1024
 
+    reranker_api_key: str
+    reranker_base_url: str
+    reranker_model: str = "BAAI/bge-reranker-v2-m3"
+
     database_url: str
 
     mineru_endpoint: str | None = None

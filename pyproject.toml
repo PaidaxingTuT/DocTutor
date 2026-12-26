@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.165.2",
+    "httpx>=0.29.0",
     "markitdown[docx,xlsx]>=0.1.10",
     "openai>=3.66.0",
     "pgvector>=0.5.1",
@@ -20,7 +21,6 @@ default = true
 
 [dependency-groups]
 dev = [
-    "httpx>=0.29.0",
     "openpyxl>=3.1.5",
     "pytest>=9.2.0",
     "python-docx>=1.2.0",

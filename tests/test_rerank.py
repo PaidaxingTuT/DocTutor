@@ -1,96 +1,111 @@
-from types import SimpleNamespace
-
 import pytest
 
 from app.core.errors import AppError
 from app.rag import rerank
 
 
-def make_hit(chunk_id: int, content: str = "") -> dict:
+def make_hit(index: int, content: str = "") -> dict:
     return {
-        "id": chunk_id,
-        "heading_path": f"章节{chunk_id}",
-        "section_index": chunk_id,
+        "id": index + 100,
+        "heading_path": f"章节{index}",
+        "section_index": index,
         "chunk_index": 0,
         "has_code": False,
-        "content": content or f"内容{chunk_id}",
+        "content": content or f"内容{index}",
         "rrf_score": 0.03,
-        "vector_rank": 1,
+        "vector_rank": index + 1,
         "keyword_rank": None,
     }
 
 
-def test_llm_rerank_reorders_and_appends_missing_candidates(monkeypatch):
+class FakeResponse:
+    def __init__(self, data=None, json_error: bool = False, http_error: bool = False):
+        self.data = data
+        self.json_error = json_error
+        self.http_error = http_error
+
+    def raise_for_status(self):
+        if self.http_error:
+            raise RuntimeError("http error")
+
+    def json(self):
+        if self.json_error:
+            raise ValueError("invalid json")
+        return self.data
+
+
+def test_rerank_hits_calls_reranker_and_appends_missing_candidates(monkeypatch):
     captured: dict = {}
 
-    class FakeCompletions:
-        def create(self, **kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(
-                            content='{"ranking": [{"id": 3, "score": 9}, {"id": 1, "score": 2}]}'
-                        )
-                    )
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return FakeResponse(
+            {
+                "results": [
+                    {"index": 0, "relevance_score": 0.2},
+                    {"index": 2, "relevance_score": 0.9},
                 ]
-            )
+            }
+        )
 
-    fake_client = SimpleNamespace(
-        chat=SimpleNamespace(completions=FakeCompletions())
-    )
-    monkeypatch.setattr(rerank, "get_llm_client", lambda: fake_client)
+    monkeypatch.setattr(rerank.httpx, "post", fake_post)
 
-    hits = [make_hit(1, "abcdEFGHIJ"), make_hit(2), make_hit(3)]
-    results = rerank.llm_rerank("问题", hits, content_len=4)
+    hits = [make_hit(0, "abcdEFGHIJ"), make_hit(1), make_hit(2)]
+    results = rerank.rerank_hits("问题", hits, content_len=4)
 
-    assert [item["id"] for item in results] == [3, 1, 2]
+    assert [item["id"] for item in results] == [102, 100, 101]
     assert [item["rerank_rank"] for item in results] == [1, 2, 3]
-    assert [item["rerank_score"] for item in results] == [9.0, 2.0, 0.0]
+    assert [item["rerank_score"] for item in results] == [0.9, 0.2, 0.0]
     assert results[0]["rrf_score"] == 0.03
-    assert captured["model"] == rerank.settings.llm_model
-    assert captured["temperature"] == 0
-    assert captured["response_format"] == {"type": "json_object"}
-    assert len(captured["messages"]) > 2
-    assert "abcd" in captured["messages"][-1]["content"]
-    assert "EFGHIJ" not in captured["messages"][-1]["content"]
+    assert captured["url"] == f"{rerank.settings.reranker_base_url}/rerank"
+    assert captured["headers"] == {"Authorization": f"Bearer {rerank.settings.reranker_api_key}"}
+    assert captured["json"]["model"] == rerank.settings.reranker_model
+    assert captured["json"]["query"] == "问题"
+    assert captured["json"]["top_n"] == 3
+    assert captured["json"]["documents"][0] == "章节0\n\nabcd"
+    assert "EFGHIJ" not in captured["json"]["documents"][0]
+    assert captured["timeout"] == rerank.RERANK_TIMEOUT
 
 
-def test_llm_rerank_empty_hits_returns_empty(monkeypatch):
+def test_rerank_hits_empty_returns_empty(monkeypatch):
     monkeypatch.setattr(
-        rerank,
-        "get_llm_client",
-        lambda: (_ for _ in ()).throw(AssertionError("空候选不应调用模型")),
+        rerank.httpx,
+        "post",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("空候选不应调用重排服务")),
     )
-    assert rerank.llm_rerank("问题", []) == []
+    assert rerank.rerank_hits("问题", []) == []
 
 
-@pytest.mark.parametrize("content", ["not json", '{"result": []}', "[]"])
-def test_llm_rerank_invalid_response_raises(monkeypatch, content):
-    class FakeCompletions:
-        def create(self, **kwargs):
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
-            )
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse(http_error=True),
+        FakeResponse(json_error=True),
+        FakeResponse({"results": []}),
+        FakeResponse({"result": []}),
+        FakeResponse({"results": [{"index": 9, "relevance_score": 0.9}]}),
+        FakeResponse({"results": [{"index": 0}]}),
+        FakeResponse({"results": [{"index": 0, "relevance_score": "bad"}]}),
+    ],
+)
+def test_rerank_hits_invalid_response_raises(monkeypatch, response):
+    monkeypatch.setattr(rerank.httpx, "post", lambda *args, **kwargs: response)
 
-    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
-    monkeypatch.setattr(rerank, "get_llm_client", lambda: fake_client)
-
+    expected_code = "rerank_failed" if response.http_error else "rerank_invalid_response"
     with pytest.raises(AppError) as error:
-        rerank.llm_rerank("问题", [make_hit(1)])
-    assert error.value.code == "rerank_invalid_response"
+        rerank.rerank_hits("问题", [make_hit(0)])
+    assert error.value.code == expected_code
     assert error.value.status_code == 502
 
 
-def test_llm_rerank_api_error_raises(monkeypatch):
-    class FakeCompletions:
-        def create(self, **kwargs):
-            raise RuntimeError("network error")
+def test_rerank_hits_api_error_raises(monkeypatch):
+    def fake_post(url, **kwargs):
+        raise RuntimeError("network error")
 
-    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
-    monkeypatch.setattr(rerank, "get_llm_client", lambda: fake_client)
+    monkeypatch.setattr(rerank.httpx, "post", fake_post)
 
     with pytest.raises(AppError) as error:
-        rerank.llm_rerank("问题", [make_hit(1)])
+        rerank.rerank_hits("问题", [make_hit(0)])
     assert error.value.code == "rerank_failed"
     assert error.value.status_code == 502

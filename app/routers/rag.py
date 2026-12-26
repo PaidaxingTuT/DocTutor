@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from app.rag import service
 from app.rag.fusion import rrf_fuse
 from app.rag.parsers import ParsedDocument, ParserFactory
-from app.rag.rerank import llm_rerank
+from app.rag.rerank import rerank_hits
 from app.rag.store import get_connection, search_keyword, search_vector
 
 router = APIRouter(prefix="/rag", tags=["rag"])
@@ -170,7 +170,7 @@ def search_keyword_document(req: SearchRequest) -> KeywordSearchResponse:
 
 @router.post("/search/hybrid", response_model=HybridSearchResponse)
 def search_hybrid_document(req: HybridSearchRequest) -> HybridSearchResponse:
-    """同时执行向量检索和关键词检索，再用 RRF 按排名融合。"""
+    """同时执行向量检索和关键词检索，按 RRF 融合，可选调用重排模型。"""
     with get_connection() as conn:
         register_vector(conn)
         vector_hits = search_vector(
@@ -195,7 +195,7 @@ def search_hybrid_document(req: HybridSearchRequest) -> HybridSearchResponse:
         k=req.rrf_k,
     )
     if req.rerank:
-        hits = llm_rerank(req.query, hits)[: req.top_k]
+        hits = rerank_hits(req.query, hits)[: req.top_k]
     return HybridSearchResponse(
         doc_id=req.doc_id,
         query=req.query,

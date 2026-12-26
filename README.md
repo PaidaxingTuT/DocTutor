@@ -10,7 +10,7 @@ DocTutor 是一个面向技术文档的入库与检索服务，基于 FastAPI、
 - 向量检索
 - PostgreSQL 全文关键词检索
 - 向量检索与关键词检索的 RRF 混合融合
-- 可选的 LLM few-shot 重排
+- 可选的 Cross-Encoder 重排（`BAAI/bge-reranker-v2-m3`）
 - 按 `doc_id`、`has_code` 过滤检索结果
 
 当前检索接口返回匹配的原文块，不生成自然语言回答。
@@ -27,7 +27,7 @@ DocTutor 是一个面向技术文档的入库与检索服务，基于 FastAPI、
 | 向量检索 | 计算问题向量与文档块的余弦距离，返回最相近的块 |
 | 关键词检索 | 使用 PostgreSQL `tsvector` 全文索引和 GIN 索引，返回相关度最高的块 |
 | 混合检索 | 同时执行向量检索和关键词检索，按 RRF 排名融合两路结果 |
-| LLM 重排 | 可选使用现有聊天模型和 few-shot，对 RRF 候选重新排序 |
+| 重排 | 可选调用独立的重排模型，对 RRF 候选重新打分排序 |
 | 元数据过滤 | 支持按文档 `doc_id` 和是否含代码围栏 `has_code` 过滤 |
 
 ## 快速开始
@@ -68,11 +68,14 @@ cp .env.example .env
 | `EMBED_BASE_URL` | OpenAI 兼容的 Embedding 服务地址 |
 | `EMBED_MODEL` | Embedding 模型，默认 `BAAI/bge-m3` |
 | `EMBED_DIM` | 向量维度，默认 `1024`，需要与模型输出及数据库列一致 |
-| `LLM_API_KEY` | 聊天模型 API Key，开启 LLM 重排时使用 |
-| `LLM_BASE_URL` | OpenAI 兼容聊天模型服务地址，开启 LLM 重排时使用 |
-| `LLM_MODEL` | 聊天模型名称，开启 LLM 重排时使用 |
+| `RERANKER_API_KEY` | 重排服务 API Key |
+| `RERANKER_BASE_URL` | 重排服务地址，默认指向 SiliconFlow 的 `/v1` |
+| `RERANKER_MODEL` | 重排模型，默认 `BAAI/bge-reranker-v2-m3` |
+| `LLM_API_KEY` | 聊天模型 API Key，当前检索流程不使用 |
+| `LLM_BASE_URL` | OpenAI 兼容聊天模型服务地址，当前检索流程不使用 |
+| `LLM_MODEL` | 聊天模型名称，当前检索流程不使用 |
 
-入库时，切块正文会发送给配置的 Embedding 服务；向量检索时，查询文本会发送给 Embedding 服务。关键词检索只访问 PostgreSQL，不调用 Embedding。开启 LLM 重排时，查询文本和重排候选块会发送给配置的 LLM 服务，并消耗对应 Token。
+入库时，切块正文会发送给配置的 Embedding 服务；向量检索时，查询文本会发送给 Embedding 服务。关键词检索只访问 PostgreSQL，不调用 Embedding。开启重排时，查询文本和重排候选块会发送给配置的 `RERANKER_*` 服务，并消耗对应服务额度。
 
 ### 启动服务
 
@@ -283,8 +286,8 @@ JSON
 | `has_code` | bool/null | 否 | `null` | 同向量/关键词检索 |
 | `candidate_k` | int | 否 | `20` | 每一路各自召回的候选数量，范围 1～100 |
 | `rrf_k` | int | 否 | `60` | RRF 公式中的平滑参数，范围 1～1000 |
-| `rerank` | bool | 否 | `false` | 是否启用 LLM 重排 |
-| `rerank_candidate_k` | int | 否 | `10` | 送入 LLM 重排的候选数量，范围 1～50 |
+| `rerank` | bool | 否 | `false` | 是否启用重排模型重排 |
+| `rerank_candidate_k` | int | 否 | `10` | 送入重排模型的候选数量，范围 1～50 |
 
 RRF 公式：
 
@@ -297,8 +300,8 @@ RRF 公式：
 - 按 `rrf_score` 降序排序，同分按 `id` 升序。
 - 未开启重排时，最终结果只保留前 `top_k` 条。
 - 只有向量检索会调用 Embedding，关键词检索不会额外调用模型。
-- 开启 `rerank` 时，RRF 先取 `rerank_candidate_k` 个候选，再交给 LLM 重排并截取前 `top_k` 条。
-- LLM 重排复用现有 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` 配置，不引入独立模型服务。输入是问题与截断后的候选正文，使用 few-shot 要求返回 JSON 排名。
+- 开启 `rerank` 时，RRF 先取 `rerank_candidate_k` 个候选，再交给重排模型重新打分并截取前 `top_k` 条。
+- 重排调用独立的 Cross-Encoder 服务：`POST {RERANKER_BASE_URL}/rerank`，使用 `RERANKER_MODEL` 指定的模型。候选文档由 `heading_path` 和截断为 500 字符的 `content` 组成，一次请求批量打分。
 
 示例：
 
@@ -334,7 +337,7 @@ JSON
       "rrf_score": 0.0325,
       "vector_rank": 1,
       "keyword_rank": 1,
-      "rerank_score": 9.0,
+      "rerank_score": 0.92,
       "rerank_rank": 1
     }
   ]
@@ -343,8 +346,8 @@ JSON
 
 - `rrf_score` 是融合后的排名分数，不与原来的 `distance` 或 `score` 直接比较。
 - `vector_rank` 和 `keyword_rank` 表示该块在对应一路中的排名，未命中时为 `null`。
-- 开启 `rerank` 时返回 `rerank_score` 和 `rerank_rank`，来自 LLM 重排结果。
-- 未开启 `rerank` 时，`rerank_score` 和 `rerank_rank` 为 `null`，且不会调用 LLM。
+- 开启 `rerank` 时返回 `rerank_score` 和 `rerank_rank`，其中 `rerank_score` 来自重排服务返回的 `relevance_score`，分数越高越相关。
+- 未开启 `rerank` 时，`rerank_score` 和 `rerank_rank` 为 `null`，且不会调用重排服务。
 - 混合检索结果不返回原始 `distance` 或 `score`。
 
 ## 数据处理流程
@@ -435,7 +438,7 @@ rrf_fuse() 按 id 去重、累加 1 / (rrf_k + rank)
   ↓
 rerank 是否开启？
   ├── 否：按 rrf_score DESC, id ASC 截取 top_k
-  └── 是：取 rerank_candidate_k 个候选 → llm_rerank() few-shot 重排 → 截取 top_k
+  └── 是：取 rerank_candidate_k 个候选 → rerank_hits() 调用重排模型 → 截取 top_k
   ↓
 返回 HybridSearchResponse
 ```
@@ -483,8 +486,8 @@ uv run --locked --env-file .env.example python -m pytest -q
 - 向量索引字段、关键词索引字段写入
 - 向量检索和关键词检索的过滤与排序 SQL
 - RRF 融合的排名计算、去重、同分排序和截断
-- LLM 重排的 few-shot 请求、候选截断、结果解析和错误处理
-- FastAPI 入库、向量/关键词/混合检索、可选 LLM 重排和参数校验接口
+- 重排服务的请求参数、候选截断、结果解析和错误处理
+- FastAPI 入库、向量/关键词/混合检索、可选重排和参数校验接口
 
 ## 项目结构
 
@@ -511,7 +514,7 @@ DocTutor/
 │       ├── chunk.py            # 结构感知切块
 │       ├── embed.py            # Embedding 调用
 │       ├── fusion.py           # RRF 混合检索融合
-│       ├── rerank.py           # LLM few-shot 重排
+│       ├── rerank.py           # 重排模型调用
 │       ├── service.py          # 公共入库流程
 │       └── store.py            # PostgreSQL/pgvector 存储与检索
 ├── scripts/
@@ -543,4 +546,5 @@ DocTutor/
 - 上传接口会一次读取整个文件到内存，当前没有文件大小限制。
 - 更换 Embedding 模型或修改 `EMBED_DIM` 后，已有向量需要重新生成，并确保数据库列维度匹配。
 - 检索不会自动初始化数据库；新库或旧表需要先执行一次入库触发 `init_db()`。
-- 开启 LLM 重排会增加模型 Token 消耗和请求延迟，候选内容会截断后发送给配置的聊天模型；该重排不是独立 Cross-Encoder 模型，排序质量取决于所选聊天模型和 few-shot 提示。
+- 开启重排会增加一次外部重排请求和响应延迟，候选正文会截断为 500 字符后发送给配置的 `RERANKER_*` 服务，排序质量取决于所选重排模型。
+- 重排服务未返回的候选会按 RRF 原顺序补在末尾，`rerank_score` 记为 `0.0`。
